@@ -1,0 +1,9 @@
+[Unit]
+Description=Codzienny raport o aktualizacjach pakietów (4:10)
+
+[Timer]
+OnCalendar=*-*-* 04:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

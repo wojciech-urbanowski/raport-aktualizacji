@@ -1,0 +1,11 @@
+[Unit]
+Description=Raport mailowy o pakietach czekających na aktualizację
+Documentation=file:/usr/local/sbin/raport-aktualizacji
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/raport-aktualizacji
+Nice=10
+IOSchedulingClass=idle

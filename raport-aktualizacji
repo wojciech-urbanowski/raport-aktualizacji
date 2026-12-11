@@ -1,0 +1,336 @@
+#!/bin/bash
+# raport-aktualizacji: codzienny raport mailowy o pakietach czekających na aktualizację.
+#
+# Uruchamia go raport-aktualizacji.timer (domyślnie codziennie o 4:10). Ręcznie (jako root):
+#   raport-aktualizacji               odśwież listy pakietów i wyślij raport
+#   raport-aktualizacji --podglad     odśwież listy i wypisz raport na ekran, bez wysyłki
+#   raport-aktualizacji --konfiguruj  ustaw konto Gmail (nadawca), hasło aplikacji i odbiorcę,
+#                                     potem wyślij próbny raport
+#
+# Pliki:
+#   /etc/raport-aktualizacji.conf  odbiorca (MAIL_TO) i ZAWSZE_WYSYLAJ
+#   /etc/msmtprc                   konto SMTP Gmail dla msmtp (bez hasła)
+#   /etc/msmtp-gmail.haslo         hasło aplikacji Gmail (tylko root)
+#
+# Niczego nie instaluje: tylko apt-get update i symulacja apt-get -s dist-upgrade.
+
+set -uo pipefail
+export LC_ALL=C.UTF-8
+
+KONF=/etc/raport-aktualizacji.conf
+MSMTPRC=/etc/msmtprc
+HASLO=/etc/msmtp-gmail.haslo
+HOST=$(hostname -s)
+
+# Pakiety, od których zależy rozruch: jądro, initramfs, firmware w /boot/firmware, EEPROM bootloadera.
+WZORZEC_ROZRUCH='^(linux-image-|linux-headers-|linux-base-|initramfs-tools|raspi-firmware$|rpi-eeprom$|rpieepromab$|librpieepromab)'
+
+MAIL_TO=""
+BLAD_UPDATE=""
+UWAGI_UPDATE=""
+ZAWSZE_WYSYLAJ=1
+# shellcheck source=/dev/null
+[[ -r $KONF ]] && . "$KONF"
+
+blad() { echo "raport-aktualizacji: $*" >&2; exit 1; }
+
+wymagaj_roota() { (( EUID == 0 )) || blad "uruchom przez sudo"; }
+
+# odmiana N pakiet pakiety pakietów
+odmiana() {
+    local n=$1 l10=$(( $1 % 10 )) l100=$(( $1 % 100 ))
+    if (( n == 1 )); then echo "$2"
+    elif (( l10 >= 2 && l10 <= 4 && (l100 < 12 || l100 > 14) )); then echo "$3"
+    else echo "$4"; fi
+}
+
+# Wypisuje sekcję raportu: nagłówek z liczbą i wiersze; pusta tablica = nic.
+sekcja() {
+    local naglowek=$1; shift
+    (( $# )) || return 0
+    printf '\n%s (%d)\n' "$naglowek" "$#"
+    printf '%s\n' "$@"
+}
+
+odswiez_listy() {
+    # Do 3 prób: listy bywają chwilowo zablokowane (apt-daily, ręczne apt) albo nie ma sieci.
+    # apt-get update kończy się zerem także wtedy, gdy nie pobrał list (tylko "W: Failed to fetch"),
+    # więc o błędzie decyduje też treść komunikatów.
+    local proba wynik=""
+    for proba in 1 2 3; do
+        if wynik=$(apt-get -q update 2>&1) \
+           && ! grep -qE '^(Err:|E:|W: Failed to fetch|W: Some index files failed)' <<<"$wynik"; then
+            UWAGI_UPDATE=$(grep -E '^(W:|E:)' <<<"$wynik" || true)
+            BLAD_UPDATE=""
+            return 0
+        fi
+        (( proba < 3 )) && sleep 120
+    done
+    BLAD_UPDATE=$(grep -E '^(W:|E:)' <<<"$wynik" || tail -n 5 <<<"$wynik")
+    UWAGI_UPDATE=""
+    return 1
+}
+
+zbuduj_raport() {
+    local sym sym_status rozbior
+    local -a rozruch=() bezpieczenstwo=() inne=() nowe=() usuwane=() wstrzymane=() zablokowane=()
+    local -A blokada=() wersja_bezp=()
+    local typ nazwa stara nowa bezp zrodlo wiersz
+
+    sym=$(apt-get -s -q dist-upgrade 2>&1)
+    sym_status=$?
+
+    # Inst nazwa [stara] (nowa Pochodzenie:wydanie/suite, ... [arch])
+    # Remv nazwa [stara]
+    rozbior=$(awk '
+        /^Inst / {
+            nazwa = $2; stara = ""
+            if ($3 ~ /^\[/) { stara = $3; gsub(/\[|\]/, "", stara) }
+            nawias = ""
+            if (match($0, /\(.*\)/)) nawias = substr($0, RSTART + 1, RLENGTH - 2)
+            nowa = nawias; sub(/ .*/, "", nowa)
+            zrodlo = nawias; sub(/^[^ ]* ?/, "", zrodlo); sub(/ \[[a-z0-9]+\]$/, "", zrodlo)
+            bezp = (zrodlo ~ /[Ss]ecurity/) ? 1 : 0
+            etykieta = zrodlo; sub(/:.*/, "", etykieta)
+            print "I|" nazwa "|" stara "|" nowa "|" bezp "|" etykieta
+            next
+        }
+        /^Remv / { stara = $3; gsub(/\[|\]/, "", stara); print "R|" $2 "|" stara "|||"; next }
+        /kept back:$/ { kb = 1; next }
+        kb && /^  / { for (i = 1; i <= NF; i++) print "K|" $i "||||"; next }
+        { kb = 0 }
+    ' <<<"$sym")
+
+    # Raspberry Pi przebudowuje część poprawek bezpieczeństwa Debiana (wersja z +rpt),
+    # więc pochodzenie z archive.raspberrypi.com nie wystarcza. Pakiet liczy się jako
+    # poprawka bezpieczeństwa także wtedy, gdy trixie-security ma wersję nowszą od zainstalowanej.
+    local -a do_sprawdzenia
+    mapfile -t do_sprawdzenia < <(awk -F'|' '$1 == "I" && $3 != "" {print $2}' <<<"$rozbior")
+    if (( ${#do_sprawdzenia[@]} )); then
+        while IFS='|' read -r nazwa nowa; do
+            [[ -z ${wersja_bezp[$nazwa]:-} ]] || dpkg --compare-versions "$nowa" gt "${wersja_bezp[$nazwa]}" \
+                && wersja_bezp[$nazwa]=$nowa
+        done < <(apt-cache madison "${do_sprawdzenia[@]}" 2>/dev/null \
+                 | awk -F'|' '$3 ~ /-security/ { gsub(/ /, "", $1); gsub(/ /, "", $2); print $1 "|" $2 }')
+    fi
+
+    while read -r nazwa; do [[ -n $nazwa ]] && blokada[$nazwa]=1; done < <(apt-mark showhold 2>/dev/null)
+    for nazwa in "${!blokada[@]}"; do zablokowane+=("  • $nazwa"); done
+
+    AKT=0; BEZP=0; ROZR=0
+    while IFS='|' read -r typ nazwa stara nowa bezp zrodlo; do
+        case $typ in
+            I)
+                if [[ -z $stara ]]; then
+                    nowe+=("  • $nazwa $nowa ($zrodlo)")
+                    continue
+                fi
+                if [[ -n ${wersja_bezp[$nazwa]:-} ]] && dpkg --compare-versions "${wersja_bezp[$nazwa]}" gt "$stara"; then
+                    bezp=1
+                fi
+                wiersz="  • $nazwa: $stara → $nowa ($zrodlo)"
+                AKT=$((AKT + 1))
+                (( bezp )) && BEZP=$((BEZP + 1))
+                if [[ $nazwa =~ $WZORZEC_ROZRUCH ]]; then
+                    (( bezp )) && wiersz+=" – bezpieczeństwo"
+                    rozruch+=("$wiersz"); ROZR=$((ROZR + 1))
+                elif (( bezp )); then
+                    bezpieczenstwo+=("$wiersz")
+                else
+                    inne+=("$wiersz")
+                fi
+                ;;
+            R) usuwane+=("  • $nazwa $stara") ;;
+            K) [[ -n ${blokada[$nazwa]:-} ]] || wstrzymane+=("  • $nazwa") ;;
+        esac
+    done <<<"$rozbior"
+
+    # Restart: plik od pakietów albo nowsze jądro zainstalowane, ale nieuruchomione.
+    local jadro smak najnowsze
+    RESTART=""
+    [[ -e /run/reboot-required ]] && RESTART="potrzebny (zgłasza /run/reboot-required)"
+    jadro=$(uname -r)
+    if [[ $jadro == *+rpt-* ]]; then
+        smak=${jadro#*+rpt-}
+        najnowsze=$(ls -1 /lib/modules | grep -E -- "\+rpt-${smak}\$" | sort -V | tail -n 1)
+        if [[ -n $najnowsze && $najnowsze != "$jadro" ]]; then
+            RESTART="potrzebny: działa jądro $jadro, zainstalowane jest $najnowsze"
+        fi
+    fi
+
+    local boot
+    boot=$(findmnt -n -o SOURCE /boot/firmware 2>/dev/null)
+    if [[ -n $boot ]]; then boot="zamontowany z $boot"; else boot="NIEZAMONTOWANY – zamontuj przed aktualizacją"; fi
+
+    # Temat
+    local -a czesci=()
+    if (( AKT == 0 )); then czesci+=("brak aktualizacji")
+    else czesci+=("$AKT $(odmiana "$AKT" aktualizacja aktualizacje aktualizacji)"); fi
+    (( BEZP )) && czesci+=("bezpieczeństwa: $BEZP")
+    (( ROZR )) && czesci+=("jądro/bootloader")
+    [[ -n $RESTART ]] && czesci+=("czeka restart")
+    TEMAT="[$HOST] "
+    [[ -n $BLAD_UPDATE ]] && TEMAT+="BŁĄD odświeżania list, "
+    TEMAT+=$(IFS=,; printf '%s' "${czesci[*]}" | sed 's/,/, /g')
+
+    # Treść
+    TRESC=$(
+        . /etc/os-release
+        printf '%s: pakiety czekające na aktualizację\n' "$HOST"
+        printf '%s, %s, jądro %s\n\n' "$(date '+%Y-%m-%d %H:%M')" "$PRETTY_NAME" "$jadro"
+
+        if [[ -n $BLAD_UPDATE ]]; then
+            printf 'UWAGA: nie udało się odświeżyć list pakietów (3 próby), poniższe dane mogą być nieaktualne:\n'
+            printf '%s\n' "$BLAD_UPDATE" | sed 's/^/  /'
+            printf '\n'
+        fi
+        if (( sym_status != 0 )); then
+            printf 'UWAGA: symulacja apt-get -s dist-upgrade zakończyła się błędem:\n'
+            grep -E '^(E:|W:)' <<<"$sym" | sed 's/^/  /'
+            printf '\n'
+        fi
+
+        if (( AKT == 0 )); then
+            printf 'Nic nie czeka na aktualizację.\n'
+        else
+            printf 'Do aktualizacji: %d %s' "$AKT" "$(odmiana "$AKT" pakiet pakiety pakietów)"
+            (( BEZP )) && printf ', w tym %d z poprawkami bezpieczeństwa' "$BEZP"
+            printf '.\n'
+        fi
+
+        if (( ${#rozruch[@]} )); then
+            sekcja "JĄDRO, FIRMWARE, BOOTLOADER" "${rozruch[@]}"
+            printf '  Przed aktualizacją: /boot/firmware musi być zamontowany (teraz: %s).\n' "$boot"
+            printf '  Po aktualizacji: restart, żeby ruszyło nowe jądro lub firmware.\n'
+        fi
+        sekcja "POPRAWKI BEZPIECZEŃSTWA" "${bezpieczenstwo[@]}"
+        sekcja "POZOSTAŁE" "${inne[@]}"
+        sekcja "NOWE PAKIETY, KTÓRE DOJDĄ" "${nowe[@]}"
+        sekcja "DO USUNIĘCIA" "${usuwane[@]}"
+        sekcja "WSTRZYMANE PRZEZ APT (kept back)" "${wstrzymane[@]}"
+        sekcja "ZABLOKOWANE (apt-mark hold)" "${zablokowane[@]}"
+
+        printf '\nSTAN SYSTEMU\n'
+        printf '  Restart: %s\n' "${RESTART:-niepotrzebny}"
+        printf '  /boot/firmware: %s\n' "$boot"
+        printf '  Wolne miejsce: %s\n' "$(df -h --output=target,avail,pcent / /boot/firmware 2>/dev/null | tail -n +2 \
+            | awk '{printf "%s%s %s (zajęte %s)", (NR > 1 ? ", " : ""), $1, $2, $3}')"
+        if [[ -z $BLAD_UPDATE ]]; then
+            if [[ -n ${UWAGI_UPDATE:-} ]]; then
+                printf '  Listy pakietów: odświeżone, z uwagami:\n'
+                printf '%s\n' "$UWAGI_UPDATE" | sed 's/^/    /'
+            else
+                printf '  Listy pakietów: odświeżone\n'
+            fi
+        fi
+
+        if (( AKT )); then
+            printf '\nAktualizacja: sudo apt update && sudo apt full-upgrade\n'
+        fi
+        printf '\n-- \nraport-aktualizacji (timer raport-aktualizacji.timer)\n'
+    )
+}
+
+wyslij() {
+    local od
+    local -a odbiorcy
+    [[ -r $MSMTPRC && -r $HASLO ]] || blad "brak konfiguracji Gmail – uruchom: sudo raport-aktualizacji --konfiguruj"
+    read -ra odbiorcy <<<"${MAIL_TO//,/ }"
+    (( ${#odbiorcy[@]} )) || blad "brak odbiorcy – uruchom: sudo raport-aktualizacji --konfiguruj"
+    od=$(awk '$1 == "from" {print $2; exit}' "$MSMTPRC")
+    {
+        printf 'From: %s <%s>\n' "$HOST" "$od"
+        printf 'To: %s\n' "$(IFS=,; printf '%s' "${odbiorcy[*]}" | sed 's/,/, /g')"
+        printf 'Subject: =?UTF-8?B?%s?=\n' "$(printf '%s' "$TEMAT" | base64 -w0)"
+        printf 'Date: %s\n' "$(LC_ALL=C date -R)"
+        printf 'MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n\n'
+        printf '%s\n' "$TRESC"
+    } | msmtp -C "$MSMTPRC" -a gmail -- "${odbiorcy[@]}" || blad "msmtp nie wysłał raportu (szczegóły: journalctl -t msmtp)"
+    echo "Wysłano: $TEMAT"
+}
+
+zapisz_konf() {
+    cat >"$KONF" <<EOF
+# Konfiguracja raportu o aktualizacjach (/usr/local/sbin/raport-aktualizacji).
+# Odbiorca raportu; kilka adresów oddziel przecinkami.
+MAIL_TO="$1"
+# 1 = wysyłaj codziennie, także gdy nic nie czeka (brak maila = coś nie działa)
+# 0 = wysyłaj tylko, gdy są aktualizacje albo błąd
+ZAWSZE_WYSYLAJ=$ZAWSZE_WYSYLAJ
+EOF
+    chmod 644 "$KONF"
+}
+
+konfiguruj() {
+    local nadawca haslo odbiorca
+    read -rp "Adres technicznego konta Gmail (nadawca): " nadawca
+    [[ $nadawca == *@*.* ]] || blad "to nie wygląda na adres e-mail: $nadawca"
+    read -rsp "Hasło aplikacji Gmail (16 znaków; nie będzie go widać; spacje można zostawić): " haslo
+    echo
+    haslo=${haslo// /}
+    [[ -n $haslo ]] || blad "puste hasło"
+    read -rp "Adres odbiorcy raportu${MAIL_TO:+ [Enter = $MAIL_TO]}: " odbiorca
+    odbiorca=${odbiorca:-$MAIL_TO}
+    [[ $odbiorca == *@*.* ]] || blad "to nie wygląda na adres e-mail: $odbiorca"
+
+    if [[ -e $MSMTPRC ]] && ! grep -q '^# Zapisane przez: raport-aktualizacji --konfiguruj' "$MSMTPRC"; then
+        cp -p "$MSMTPRC" "$MSMTPRC.przed-raport-aktualizacji"
+        echo "Dotychczasowy $MSMTPRC zapisany jako $MSMTPRC.przed-raport-aktualizacji"
+    fi
+    ( umask 077; printf '%s\n' "$haslo" >"$HASLO" )
+    cat >"$MSMTPRC" <<EOF
+# msmtp: wysyłka poczty przez techniczne konto Gmail.
+# Zapisane przez: raport-aktualizacji --konfiguruj. Hasło aplikacji jest w $HASLO
+# (tylko root), więc przez to konto może wysyłać tylko root.
+defaults
+auth           on
+tls            on
+tls_trust_file /etc/ssl/certs/ca-certificates.crt
+syslog         LOG_MAIL
+
+account        gmail
+host           smtp.gmail.com
+port           587
+from           $nadawca
+user           $nadawca
+passwordeval   "cat $HASLO"
+
+account default : gmail
+EOF
+    chmod 644 "$MSMTPRC"
+    MAIL_TO=$odbiorca
+    zapisz_konf "$MAIL_TO"
+    echo "Zapisane. Odświeżam listy pakietów i wysyłam próbny raport na $MAIL_TO..."
+    odswiez_listy
+    zbuduj_raport
+    wyslij
+}
+
+case "${1:-}" in
+    "")
+        wymagaj_roota
+        odswiez_listy
+        zbuduj_raport
+        if (( AKT == 0 && ZAWSZE_WYSYLAJ != 1 )) && [[ -z $BLAD_UPDATE ]]; then
+            echo "Brak aktualizacji, nie wysyłam (ZAWSZE_WYSYLAJ=0)."
+            exit 0
+        fi
+        wyslij
+        ;;
+    --podglad)
+        wymagaj_roota
+        odswiez_listy
+        zbuduj_raport
+        printf 'Temat: %s\n\n%s\n' "$TEMAT" "$TRESC"
+        ;;
+    --konfiguruj)
+        wymagaj_roota
+        konfiguruj
+        ;;
+    -h|--help)
+        sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+        ;;
+    *)
+        blad "nieznana opcja: $1 (zobacz --help)"
+        ;;
+esac
